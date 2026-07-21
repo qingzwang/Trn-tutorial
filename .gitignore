@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# Neuron compiler byproducts
+PostSPMDPassesExecutionDuration.txt
+*.neff
+*.hlo_module.pb

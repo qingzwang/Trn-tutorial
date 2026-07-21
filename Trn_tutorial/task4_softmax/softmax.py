@@ -17,12 +17,18 @@ For clarity this kernel assumes M is a multiple of 128; N is arbitrary.
 """
 
 import argparse
+import os
+import sys
+
 import numpy as np
 import torch
 from torch_xla.core import xla_model as xm
 
 import neuronxcc.nki as nki
 import neuronxcc.nki.language as nl
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bench_utils import benchmark_sim, benchmark_cpu, benchmark_device  # noqa: E402
 
 
 @nki.jit
@@ -99,14 +105,49 @@ def run_on_device():
     print("[device] PASS")
 
 
+def run_benchmark(n_sim=3, n_cpu=20, n_dev=20):
+    print("=== Task 4: row-wise softmax ===")
+    x_np_sim = (np.random.default_rng(0).standard_normal((256, 1024)) * 8.0).astype(np.float32)
+    benchmark_sim("nki_softmax (256, 1024)",
+                  lambda: nki.simulate_kernel(nki_softmax, x_np_sim),
+                  n=n_sim)
+
+    # ---- CPU baselines at device shape --------------------------------------
+    x_np = (np.random.default_rng(1).standard_normal((1024, 4096)) * 8.0).astype(np.float32)
+    x_cpu = torch.from_numpy(x_np).clone()
+
+    def np_softmax():
+        m = x_np.max(axis=1, keepdims=True)
+        e = np.exp(x_np - m)
+        return e / e.sum(axis=1, keepdims=True)
+
+    benchmark_cpu("numpy  softmax  (1024, 4096)", np_softmax, n=n_cpu)
+    benchmark_cpu("torch  softmax  (1024, 4096) [cpu]",
+                  lambda: torch.softmax(x_cpu, dim=-1), n=n_cpu)
+
+    # ---- Neuron -------------------------------------------------------------
+    device = xm.xla_device()
+    torch.manual_seed(0)
+    x = torch.randn((1024, 4096), dtype=torch.float32, device=device) * 8.0
+
+    benchmark_device(
+        "nki_softmax (1024, 4096)  vs  torch.softmax(x, dim=-1)",
+        nki_fn=lambda: nki_softmax(x),
+        ref_fn=lambda: torch.softmax(x, dim=-1),
+        n=n_dev,
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["device", "sim", "both"], default="both")
+    p.add_argument("--mode", choices=["device", "sim", "both", "bench"], default="both")
     a = p.parse_args()
     if a.mode in ("sim", "both"):
         run_in_simulator()
     if a.mode in ("device", "both"):
         run_on_device()
+    if a.mode == "bench":
+        run_benchmark()
 
 
 if __name__ == "__main__":

@@ -84,6 +84,46 @@ python softmax.py --mode both
 `row_sum - 1` is a sanity check specific to softmax: every row must sum to
 exactly 1. Both simulator and device stay under `3e-6`.
 
+## Benchmark
+
+```bash
+python softmax.py --mode bench
+```
+
+Reference numbers on trn2.48xlarge (fp32, 1024×4096, host = 96-thread Xeon):
+
+| Path                  | Median    | Notes                                       |
+|-----------------------|-----------|---------------------------------------------|
+| numpy on CPU          | 14.76 ms  | serial `exp` on each row, single-threaded.  |
+| torch on CPU          |  0.815 ms | vectorized MKL softmax, 96-way parallel.    |
+| torch (XLA) on Neuron |  4.313 ms | reference for the speedup column.           |
+| NKI on Neuron         |  5.513 ms | teaching kernel, fp32.                      |
+| NKI simulator (256×1024) | 19.75 ms | Python + numpy trace.                     |
+
+Full bench log:
+```
+[bench-cpu]  numpy   softmax (1024×4096)  mean=12.276ms median=14.760ms min=8.853ms
+[bench-cpu]  torch   softmax (1024×4096)  mean= 1.088ms median= 0.815ms min=0.216ms
+[bench-dev]  NKI       (Neuron)           mean= 5.475ms median= 5.513ms min=5.207ms
+[bench-dev]  torch(XLA)                   mean= 4.358ms median= 4.313ms min=4.195ms
+             speedup NKI vs torch(XLA) = 0.80×
+```
+
+**Notice the numpy row.** 14.7 ms — because numpy `exp` isn't threaded across
+rows for you, so a 1024-row softmax is essentially serialized. Torch on the
+same CPU parallelizes internally and hits 0.8 ms (17× faster). This is
+exactly why we hand-tile softmax on the accelerator: 96-way CPU parallelism
+already beats a naive fp32 Neuron kernel at this workload size.
+
+Where the Neuron paths pay off is *combined with a matmul on the same
+device* — e.g. `Q^T @ K → softmax → @ V` (Task 6's flash-attention pattern),
+where round-tripping through the CPU would swamp the softmax time in DMAs.
+
+The 20% gap between NKI and XLA on Neuron: the reduction path in our
+kernel launches many small ops (max, subtract, exp, sum, divide). Rewriting
+with `nisa.tensor_reduce` + `nisa.reciprocal` + `nisa.tensor_scalar` (as
+in the bootcamp's `softmax_isa`) fuses them and closes most of the gap.
+
 ## Extensions
 
 * Try `x *= 20` and see the naive un-shifted version blow up. Then reproduce

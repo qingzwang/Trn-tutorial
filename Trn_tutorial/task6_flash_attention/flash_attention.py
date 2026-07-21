@@ -36,6 +36,9 @@ blocks, doing the online-softmax update above. It's ~60 lines of NKI.
 
 import argparse
 import math
+import os
+import sys
+
 import numpy as np
 import torch
 from torch_xla.core import xla_model as xm
@@ -43,6 +46,9 @@ from torch_xla.core import xla_model as xm
 import neuronxcc.nki as nki
 import neuronxcc.nki.language as nl
 import neuronxcc.nki.isa as nisa
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bench_utils import benchmark_sim, benchmark_cpu, benchmark_device  # noqa: E402
 
 
 @nki.jit
@@ -171,14 +177,61 @@ def run_on_device():
     print("[device] PASS")
 
 
+def run_benchmark(n_sim=2, n_cpu=8, n_dev=10):
+    print("=== Task 6: mini flash-attention forward ===")
+    rng = np.random.default_rng(0)
+    d, seq_q, seq_kv = 128, 256, 256
+    Q_sim = (rng.standard_normal((d, seq_q)) * 0.5).astype(np.float32)
+    K_sim = (rng.standard_normal((d, seq_kv)) * 0.5).astype(np.float32)
+    V_sim = (rng.standard_normal((seq_kv, d)) * 0.5).astype(np.float32)
+    scale_sim = np.float32(1.0 / math.sqrt(d))
+    benchmark_sim(f"flash_attn_fwd (d,sq,skv={d},{seq_q},{seq_kv})",
+                  lambda: nki.simulate_kernel(flash_attn_fwd, Q_sim, K_sim, V_sim, scale_sim),
+                  n=n_sim)
+
+    # ---- CPU baseline at device shape ---------------------------------------
+    d, seq_q, seq_kv = 128, 1024, 1024
+    Q_cpu = torch.randn((d, seq_q),  dtype=torch.float32) * 0.5
+    K_cpu = torch.randn((d, seq_kv), dtype=torch.float32) * 0.5
+    V_cpu = torch.randn((seq_kv, d), dtype=torch.float32) * 0.5
+    scale = 1.0 / math.sqrt(d)
+
+    def _cpu_attn():
+        S = (Q_cpu.T @ K_cpu) * scale
+        return torch.softmax(S, dim=-1) @ V_cpu
+
+    benchmark_cpu(f"torch  softmax(Q^TK)V  (d,sq,skv={d},{seq_q},{seq_kv}) [cpu]",
+                  _cpu_attn, n=n_cpu)
+
+    # ---- Neuron -------------------------------------------------------------
+    device = xm.xla_device()
+    torch.manual_seed(0)
+    Q = torch.randn((d, seq_q),  dtype=torch.float32, device=device) * 0.5
+    K = torch.randn((d, seq_kv), dtype=torch.float32, device=device) * 0.5
+    V = torch.randn((seq_kv, d), dtype=torch.float32, device=device) * 0.5
+
+    def _torch_attn():
+        S = (Q.T @ K) * scale
+        return torch.softmax(S, dim=-1) @ V
+
+    benchmark_device(
+        f"flash_attn_fwd (d,sq,skv={d},{seq_q},{seq_kv})  vs  torch softmax(Q^TK)V",
+        nki_fn=lambda: flash_attn_fwd(Q, K, V, scale),
+        ref_fn=_torch_attn,
+        n=n_dev,
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["device", "sim", "both"], default="both")
+    p.add_argument("--mode", choices=["device", "sim", "both", "bench"], default="both")
     a = p.parse_args()
     if a.mode in ("sim", "both"):
         run_in_simulator()
     if a.mode in ("device", "both"):
         run_on_device()
+    if a.mode == "bench":
+        run_benchmark()
 
 
 if __name__ == "__main__":

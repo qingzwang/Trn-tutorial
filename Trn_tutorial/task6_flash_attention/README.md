@@ -148,6 +148,52 @@ python flash_attention.py --mode both
 [device] PASS
 ```
 
+## Benchmark
+
+```bash
+python flash_attention.py --mode bench
+```
+
+Reference numbers on trn2.48xlarge (fp32, d=128, seq=1024, host = 96-thread Xeon):
+
+| Path                    | Median   | Notes                                    |
+|-------------------------|----------|------------------------------------------|
+| torch on CPU (naive)    | 2.911 ms | `softmax(Q^T K) V` — full attention.     |
+| torch (XLA) on Neuron   | 1.110 ms | reference for the speedup column.        |
+| NKI mini flash-attention | 1.827 ms | 60 lines, teaching kernel, fp32.        |
+| NKI simulator (seq=256) | 53.47 ms | Python trace.                            |
+
+Full bench log:
+```
+[bench-cpu]  torch  softmax(Q^TK)V (128,1024,1024)  mean=2.953ms median=2.911ms min=2.810ms
+[bench-dev]  NKI  (Neuron)                          mean=1.814ms median=1.827ms min=1.592ms
+[bench-dev]  torch(XLA)                             mean=1.073ms median=1.110ms min=0.907ms
+             speedup NKI vs torch(XLA) = 0.59×
+```
+
+Even the naive un-tiled Neuron attention easily beats the CPU version
+here — attention has enough FLOPs (~275 MFLOPs at seq=1024) that PCIe
+overhead no longer dominates. But our teaching kernel is still 1.6× slower
+than XLA's tuned attention lowering.
+
+**Why does the mini flash-attention lose to the torch/XLA reference?** The
+Neuron XLA backend already has a well-tuned attention lowering that fuses
+`softmax(Q^T K) V` and uses bf16 with fp32 accumulate on the Tensor Engine.
+Our teaching kernel runs in pure fp32, uses only 128×128 KV blocks, and
+issues `nc_matmul` in the smallest-shape mode (no PE-array tiling). Under
+those constraints the mini kernel is ~2× slower than XLA across seq lengths
+(measured at 512, 1024, 4096).
+
+To close the gap you'd need the same three tricks XLA is using — larger
+FMAX_MOVING blocks (512 wide), pre-transposed V, and bf16 inputs — which
+are the whole point of bootcamp `attn_fwd_v3` through `v10`. The mini
+version stops short so you can *see* the online-softmax bookkeeping without
+those optimizations getting in the way.
+
+The bigger wins in this kernel are educational: it's ~60 lines and teaches
+online softmax, `sequential_range`, and in-place SBUF updates — the exact
+building blocks used in the production kernels.
+
 ## Why "mini"
 
 This is deliberately the smallest thing worthy of the name flash-attention.

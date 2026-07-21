@@ -107,6 +107,51 @@ zero:** the simulator adds partial matmuls in a slightly different order than
 the systolic array; different fp32 add ordering ⇒ different last-bit rounding.
 Both are well within the reference GEMM tolerance.
 
+## Benchmark
+
+```bash
+python matmul.py --mode bench
+```
+
+Reference numbers on trn2.48xlarge (fp32, 1024³ matmul, host = 96-thread Xeon):
+
+| Path                  | Median   | GFLOP/s | Notes                              |
+|-----------------------|----------|--------:|------------------------------------|
+| numpy on CPU          | 1.289 ms |   1670  | 96-thread MKL sgemm.               |
+| torch on CPU          | 0.700 ms |   3068  | same BLAS, different linkage path. |
+| torch (XLA) on Neuron | 2.348 ms |    915  | educational size — not big enough. |
+| NKI on Neuron         | 2.996 ms |    717  | teaching kernel, fp32, no PE tiling.|
+| NKI simulator (256³)  |  33.89 ms |    —    | Python trace.                     |
+
+A 1024³ fp32 GEMM is 2.15 GFLOP. The 96-thread Xeon here is *very* fast at
+this size — 2 MB matrices sit in L2/L3. Neuron shines at BIGGER problems
+(where CPU falls off a cliff) and lower precision. Try 4096³ bf16:
+
+```python
+# in run_benchmark, replace M,K,N = 1024,1024,1024 with:
+M, K, N = 4096, 4096, 4096          # 128 GFLOP
+# and change dtype to torch.bfloat16
+```
+
+You should see the XLA path pull far ahead of CPU (~10-20×) and NKI trail
+it by ~30% due to the same "no PE tiling" reason described below.
+
+Full bench log:
+```
+[bench-cpu]  numpy   A @ B (1024³)  mean=1.601ms  median=1.289ms  min=1.246ms
+[bench-cpu]  torch   A @ B (1024³)  mean=0.762ms  median=0.700ms  min=0.613ms
+[bench-dev]  NKI      (Neuron)      mean=3.038ms  median=2.996ms  min=2.696ms
+[bench-dev]  torch(XLA)             mean=2.329ms  median=2.348ms  min=2.017ms
+             speedup NKI vs torch(XLA) = 0.77×
+```
+
+The XLA reference hits ~1× of NKI here on Neuron by (a) casting to bf16
+with fp32 accumulate and (b) using PE-array tiling. Reproduce those two
+tricks in the NKI kernel (add `dtype=nl.bfloat16` on the `nl.load`s and
+pass `tile_position` / `tile_size` to `nc_matmul`) and you can close most
+of the gap — but that's kept out of the teaching kernel to stay under
+100 lines.
+
 ## Extending it
 
 Two natural next steps (both are TODOs left intentionally for readers):

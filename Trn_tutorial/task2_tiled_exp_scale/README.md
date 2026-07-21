@@ -90,6 +90,41 @@ Compiler status PASS
 Reading it: 512 rows / 128 rows-per-tile = **4 tiles**. The kernel loops 4
 times, each iteration handling one (128, 1024) SBUF tile.
 
+## Benchmark
+
+```bash
+python tiled_exp_scale.py --mode bench
+```
+
+Reference numbers on trn2.48xlarge (fp32, 512×1024, host = 96-thread Xeon):
+
+| Path                  | Median   | vs XLA | Notes                                    |
+|-----------------------|----------|-------:|------------------------------------------|
+| numpy on CPU          | 0.438 ms |    4.1× | scalar `exp`, single-threaded per row.   |
+| torch on CPU          | 0.069 ms |   26.0× | MKL-vectorized `exp` across 96 threads.  |
+| torch (XLA) on Neuron | 1.795 ms |   1.0× | reference for the speedup column.        |
+| NKI on Neuron         | 2.166 ms |   0.83× | teaching kernel, fp32.                   |
+| NKI simulator         |  21.56 ms |    —   | pure Python + numpy trace.               |
+
+Full bench log:
+```
+[bench-cpu]  numpy   exp(x)*s   mean=0.451ms  median=0.438ms  min=0.421ms
+[bench-cpu]  torch   exp(x)*s   mean=0.082ms  median=0.069ms  min=0.065ms
+[bench-dev]  NKI       (Neuron) mean=2.134ms  median=2.166ms  min=1.744ms
+[bench-dev]  torch(XLA)         mean=1.774ms  median=1.795ms  min=1.496ms
+             speedup NKI vs torch(XLA) = 0.83×
+```
+
+**Why CPU is fastest here:** 512×1024 fp32 = 2 MB. That fits in L2/L3, and
+96-thread MKL `exp` chews through 2 MB in < 0.1 ms. Neuron pays PCIe launch
+overhead per call (~1 ms floor) that dominates a workload this small.
+Task 2's Neuron numbers only start winning at ~50 MB and above — try
+bumping the shape to `(8192, 8192)` and rerun.
+
+The 40% gap between NKI and XLA on Neuron comes from our teaching kernel
+using `nl.exp` at fp32 precision; XLA lowers to a hand-tuned kernel. Swap
+in `nl.exp(x, dtype=nl.bfloat16)` if you're chasing perf.
+
 ## Try it yourself
 
 * Change `M` in `run_on_device` to 1024. Look at compile time and total

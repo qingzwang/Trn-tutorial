@@ -20,6 +20,9 @@ Assumes M, K multiples of 128; N a multiple of 512 (same as Task 3).
 
 import argparse
 import math
+import os
+import sys
+
 import numpy as np
 import torch
 from torch_xla.core import xla_model as xm
@@ -27,6 +30,9 @@ from torch_xla.core import xla_model as xm
 import neuronxcc.nki as nki
 import neuronxcc.nki.language as nl
 import neuronxcc.nki.isa as nisa
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bench_utils import benchmark_sim, benchmark_cpu, benchmark_device  # noqa: E402
 
 
 @nki.jit
@@ -133,14 +139,55 @@ def run_on_device():
     print("[device] PASS")
 
 
+def run_benchmark(n_sim=2, n_cpu=10, n_dev=20):
+    print("=== Task 5: matmul + bias + GELU ===")
+    rng = np.random.default_rng(0)
+    M, K, N = 256, 256, 1024
+    A_sim = rng.standard_normal((M, K)).astype(np.float32)
+    B_sim = rng.standard_normal((K, N)).astype(np.float32)
+    bias_sim = rng.standard_normal((1, N)).astype(np.float32)
+    AT_sim = np.ascontiguousarray(A_sim.T)
+    benchmark_sim(f"nki_matmul_bias_gelu (M,K,N={M},{K},{N})",
+                  lambda: nki.simulate_kernel(nki_matmul_bias_gelu, AT_sim, B_sim, bias_sim),
+                  n=n_sim)
+
+    # ---- CPU baselines at device shape --------------------------------------
+    M, K, N = 1024, 1024, 1024
+    A_np = rng.standard_normal((M, K)).astype(np.float32)
+    B_np = rng.standard_normal((K, N)).astype(np.float32)
+    bias_np = rng.standard_normal((1, N)).astype(np.float32)
+    A_cpu = torch.from_numpy(A_np)
+    B_cpu = torch.from_numpy(B_np)
+    bias_cpu = torch.from_numpy(bias_np)
+    benchmark_cpu(f"torch  gelu(A@B + bias)  (M,K,N={M},{K},{N}) [cpu]",
+                  lambda: _torch_gelu(A_cpu @ B_cpu + bias_cpu), n=n_cpu)
+
+    # ---- Neuron -------------------------------------------------------------
+    device = xm.xla_device()
+    torch.manual_seed(0)
+    A = torch.randn((M, K), dtype=torch.float32, device=device)
+    B = torch.randn((K, N), dtype=torch.float32, device=device)
+    bias = torch.randn((1, N), dtype=torch.float32, device=device)
+    AT = A.transpose(0, 1).contiguous()
+
+    benchmark_device(
+        f"nki_matmul_bias_gelu (M,K,N={M},{K},{N})  vs  torch fused eqiv.",
+        nki_fn=lambda: nki_matmul_bias_gelu(AT, B, bias),
+        ref_fn=lambda: _torch_gelu(A @ B + bias),
+        n=n_dev,
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["device", "sim", "both"], default="both")
+    p.add_argument("--mode", choices=["device", "sim", "both", "bench"], default="both")
     a = p.parse_args()
     if a.mode in ("sim", "both"):
         run_in_simulator()
     if a.mode in ("device", "both"):
         run_on_device()
+    if a.mode == "bench":
+        run_benchmark()
 
 
 if __name__ == "__main__":

@@ -35,11 +35,54 @@ Every task exposes the same CLI:
 python <task>.py --mode sim      # numpy simulator, fast, no device needed
 python <task>.py --mode device   # compile + run on a NeuronCore
 python <task>.py --mode both     # both, sim first
+python <task>.py --mode bench    # timing: sim + device, compile vs steady-state
 ```
 
 The device path uses `torch-xla`; the first run per kernel takes ~30 s while
 the Neuron compiler produces a NEFF (Neuron Executable File Format). Subsequent
 runs of the same shape hit the cache and finish in seconds.
+
+## Reading `--mode bench` output
+
+Bench mode reports **four** things — a full ladder from CPU to hand-written NKI:
+
+1. **NKI simulator time** — pure Python + numpy, useful only to see relative
+   kernel complexity (matmul is bigger than exp+scale, etc.). Not comparable
+   to real hardware.
+2. **CPU baselines** — numpy and torch running on the host Xeon (this trn2
+   has 96 threads). `benchmark_cpu` forces materialization with
+   `.sum().item()` on every call because torch on CPU dispatches into MKL
+   kernels that can complete asynchronously; the sync adds ~0.02–0.05 ms
+   of overhead, dwarfed by any real op.
+3. **Compile / first-call latency** on Neuron — the first device call
+   includes graph tracing + Neuron compilation to a NEFF. The Neuron runtime
+   caches NEFFs under `/var/tmp/neuron-compile-cache/`, so **the same script
+   rerun a few seconds later drops this to ~10 ms**. Clear that cache to
+   see a cold compile again.
+4. **Steady-state execution time** — mean / median / min of 10–20 runs on
+   Neuron for both NKI and torch-XLA, after warmup. The speedup line divides
+   `torch(XLA) mean / NKI mean` — > 1.0 means the NKI kernel is faster than
+   the same op expressed in torch and lowered by the Neuron XLA backend.
+
+The device benchmark forces materialization with `.cpu()` on every run.
+Without it, torch-XLA is lazy and will dead-code-eliminate a discarded
+result — you'd see a constant ~0.1 ms "reference time" regardless of shape.
+
+**Is CPU or Neuron faster? Should NKI beat the XLA backend?** Depends on
+the workload:
+
+* **Small workloads (Tasks 1, 2, 4)** — CPU wins. 96-thread MKL beats
+  Neuron's ~1 ms PCIe launch floor for anything that fits in cache.
+* **Compute-heavy workloads (Tasks 3, 5, 6)** — Neuron is competitive with
+  CPU at 1024³ fp32 and pulls far ahead at larger shapes / lower precision.
+* **NKI vs the XLA lowering** — Our teaching kernels use fp32 without
+  PE-array tiling, so they land between 0.5× and 1.0× of the XLA reference
+  on Neuron. The point of writing NKI is either (a) to express *fused* ops
+  that XLA wouldn't fuse (Task 5 puts three ops in one SBUF pass; Task 6
+  skips the O(seq²) HBM write), or (b) to hand-tune shapes the autotuner
+  doesn't cover.
+
+See each task's README "Benchmark" section for the concrete numbers.
 
 ## How the pieces fit together
 

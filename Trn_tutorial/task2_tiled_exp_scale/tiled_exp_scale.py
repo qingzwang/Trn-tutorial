@@ -17,12 +17,18 @@ Kernel signature: y = exp(x) * scale
 
 import argparse
 import math
+import os
+import sys
+
 import numpy as np
 import torch
 from torch_xla.core import xla_model as xm
 
 import neuronxcc.nki as nki
 import neuronxcc.nki.language as nl
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bench_utils import benchmark_sim, benchmark_cpu, benchmark_device  # noqa: E402
 
 
 @nki.jit
@@ -93,15 +99,44 @@ def run_on_device():
     print("[device] PASS")
 
 
+def run_benchmark(n_sim=5, n_cpu=30, n_dev=20):
+    print("=== Task 2: tiled exp * scale ===")
+    x_np = np.random.default_rng(0).standard_normal((512, 1024)).astype(np.float32)
+    scale = 0.5
+    benchmark_sim("nki_exp_scale (512, 1024)",
+                  lambda: nki.simulate_kernel(nki_exp_scale, x_np, scale),
+                  n=n_sim)
+
+    # ---- CPU baselines ------------------------------------------------------
+    x_cpu = torch.randn((512, 1024), dtype=torch.float32)
+    benchmark_cpu("numpy  exp(x)*s  (512, 1024)", lambda: np.exp(x_np) * scale, n=n_cpu)
+    benchmark_cpu("torch  exp(x)*s  (512, 1024) [cpu]",
+                  lambda: torch.exp(x_cpu) * scale, n=n_cpu)
+
+    # ---- Neuron -------------------------------------------------------------
+    device = xm.xla_device()
+    torch.manual_seed(0)
+    x = torch.randn((512, 1024), dtype=torch.float32, device=device)
+
+    benchmark_device(
+        "nki_exp_scale (512, 1024)  vs  torch.exp(x) * scale",
+        nki_fn=lambda: nki_exp_scale(x, scale),
+        ref_fn=lambda: torch.exp(x) * scale,
+        n=n_dev,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["device", "sim", "both"], default="both")
+    parser.add_argument("--mode", choices=["device", "sim", "both", "bench"], default="both")
     args = parser.parse_args()
 
     if args.mode in ("sim", "both"):
         run_in_simulator()
     if args.mode in ("device", "both"):
         run_on_device()
+    if args.mode == "bench":
+        run_benchmark()
 
 
 if __name__ == "__main__":

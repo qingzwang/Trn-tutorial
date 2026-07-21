@@ -27,6 +27,9 @@ handle ragged edges — see README for a pointer.
 """
 
 import argparse
+import os
+import sys
+
 import numpy as np
 import torch
 from torch_xla.core import xla_model as xm
@@ -34,6 +37,9 @@ from torch_xla.core import xla_model as xm
 import neuronxcc.nki as nki
 import neuronxcc.nki.language as nl
 import neuronxcc.nki.isa as nisa
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bench_utils import benchmark_sim, benchmark_cpu, benchmark_device  # noqa: E402
 
 
 @nki.jit
@@ -135,14 +141,52 @@ def run_on_device():
     print("[device] PASS")
 
 
+def run_benchmark(n_sim=3, n_cpu=10, n_dev=20):
+    print("=== Task 3: matmul on Tensor Engine ===")
+    rng = np.random.default_rng(0)
+    M, K, N = 256, 256, 1024
+    A = rng.standard_normal((M, K)).astype(np.float32)
+    B = rng.standard_normal((K, N)).astype(np.float32)
+    AT = np.ascontiguousarray(A.T)
+    benchmark_sim(f"nki_matmul (M,K,N={M},{K},{N})",
+                  lambda: nki.simulate_kernel(nki_matmul, AT, B),
+                  n=n_sim)
+
+    # ---- CPU baselines at the device shape ---------------------------------
+    M, K, N = 1024, 1024, 1024
+    A_np = rng.standard_normal((M, K)).astype(np.float32)
+    B_np = rng.standard_normal((K, N)).astype(np.float32)
+    A_cpu = torch.from_numpy(A_np)
+    B_cpu = torch.from_numpy(B_np)
+    benchmark_cpu(f"numpy  A @ B  (M,K,N={M},{K},{N})", lambda: A_np @ B_np, n=n_cpu)
+    benchmark_cpu(f"torch  A @ B  (M,K,N={M},{K},{N}) [cpu]",
+                  lambda: A_cpu @ B_cpu, n=n_cpu)
+
+    # ---- Neuron ------------------------------------------------------------
+    device = xm.xla_device()
+    torch.manual_seed(0)
+    A = torch.randn((M, K), dtype=torch.float32, device=device)
+    B = torch.randn((K, N), dtype=torch.float32, device=device)
+    AT = A.transpose(0, 1).contiguous()
+
+    benchmark_device(
+        f"nki_matmul (M,K,N={M},{K},{N})  vs  torch A @ B",
+        nki_fn=lambda: nki_matmul(AT, B),
+        ref_fn=lambda: A @ B,
+        n=n_dev,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["device", "sim", "both"], default="both")
+    parser.add_argument("--mode", choices=["device", "sim", "both", "bench"], default="both")
     args = parser.parse_args()
     if args.mode in ("sim", "both"):
         run_in_simulator()
     if args.mode in ("device", "both"):
         run_on_device()
+    if args.mode == "bench":
+        run_benchmark()
 
 
 if __name__ == "__main__":

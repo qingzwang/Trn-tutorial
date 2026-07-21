@@ -67,6 +67,39 @@ Compiler status PASS
 Zero absolute error is expected: the kernel does the same additions torch
 would do, on the same fp32 inputs, in the same order.
 
+## Benchmark
+
+```bash
+python tensor_add.py --mode bench
+```
+
+Reference numbers on trn2.48xlarge (fp32, host = 96-thread Xeon):
+
+```
+[bench-sim]  nki_tensor_add (64, 512)   mean= 7.89 ms  median= 7.89 ms   min= 7.74 ms
+[bench-cpu]  numpy   a+b  (64, 512)     mean= 0.012 ms median= 0.013 ms  min= 0.010 ms
+[bench-cpu]  torch   a+b  (64, 512)     mean= 0.011 ms median= 0.010 ms  min= 0.009 ms
+[bench-dev]  NKI     add on device      mean= 2.011 ms median= 2.108 ms  min= 1.263 ms
+[bench-dev]  torch(XLA) add on device   mean= 1.762 ms median= 1.778 ms  min= 1.583 ms
+             speedup NKI vs torch(XLA) = 0.88x
+```
+
+Everything comparable side-by-side:
+
+| Path                  | Median   | Notes                                        |
+|-----------------------|----------|----------------------------------------------|
+| numpy on CPU          | 0.013 ms | 32 KB fits in L2, so CPU is very fast here.  |
+| torch on CPU          | 0.010 ms | Same.                                        |
+| torch (XLA) on Neuron | 1.778 ms | Dominated by launch + DMA overhead.          |
+| NKI on Neuron         | 2.108 ms | Same overhead, plus our extra `nl.load`s.    |
+| NKI simulator         | 7.89 ms  | Pure Python trace + numpy. Not hardware.     |
+
+For a workload this small the "CPU wins" — because both CPU and Neuron are
+IO-bound at 32 KB, but CPU has zero PCIe / launch overhead. Task 1 isn't
+about speed at all — it's about seeing the compile-vs-steady-state gap
+(first call ≈ 114 ms cold → 2 ms warm) and getting the shape of the
+benchmark output straight before larger tasks.
+
 ## Common gotchas
 
 * **`nl.load` returns a tile, not a torch tensor.** You can't `.cpu()` it or
