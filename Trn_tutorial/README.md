@@ -42,6 +42,93 @@ The device path uses `torch-xla`; the first run per kernel takes ~30 s while
 the Neuron compiler produces a NEFF (Neuron Executable File Format). Subsequent
 runs of the same shape hit the cache and finish in seconds.
 
+## What the five timing rows actually mean
+
+Every task's `--mode bench` output has these five rows. They *look* like
+they're all doing "the same op" (e.g. `a + b`), but they take five very
+different code paths. Understanding what each row measures is the whole
+point of the bench.
+
+Concrete example — Task 1's row-by-row on this trn2 host:
+
+| Row                   | Time      | Runs on   | Data lives in | Compiler          | Who writes the kernel |
+|-----------------------|-----------|-----------|---------------|-------------------|-----------------------|
+| `numpy on CPU`        | 0.013 ms  | Xeon      | host DRAM     | none              | numpy built-in         |
+| `torch on CPU`        | 0.010 ms  | Xeon      | host DRAM     | none              | PyTorch ATen           |
+| `torch (XLA) Neuron`  | 1.778 ms  | NeuronCore | HBM          | XLA → neuron-cc   | XLA lowering (auto)    |
+| `NKI on Neuron`       | 2.108 ms  | NeuronCore | HBM          | neuron-cc         | **you**, by hand       |
+| `NKI simulator`       | 7.89 ms   | Xeon      | host DRAM     | none              | your NKI, run on numpy |
+
+Line-by-line:
+
+### 1. `numpy on CPU` — Xeon, host DRAM, synchronous
+```python
+a_np + b_np    # numpy.ndarray
+```
+Python → numpy C backend → SIMD (AVX-512). Synchronous: `+` returns
+when the result is already written. For tiny data (32 KB fits in L2)
+this is essentially free.
+
+### 2. `torch on CPU` — same chip, ATen + MKL threads
+```python
+a_cpu + b_cpu    # torch.Tensor(device="cpu")
+```
+Python → ATen → MKL / OpenMP → SIMD. Same host CPU as numpy, different
+dispatch path. **Async** internally: ATen kernels can return before
+their worker threads flush, which is why `benchmark_cpu` inserts
+`.sum().item()` to force a fence. Without that sync, the first per-iter
+timing can look impossibly small (~0.05 ms for a real 0.8 ms op).
+
+### 3. `torch (XLA) on Neuron` — NeuronCore, HBM, lazy
+```python
+a = torch.rand(..., device=xm.xla_device())   # tensor lives in HBM
+a + b                                          # lowered by XLA + Neuron
+```
+Python → torch-XLA → XLA HLO IR → **Neuron compiler** → NEFF → runtime
+→ NeuronCore Vector Engine. **Lazy**: `a + b` only adds a node to the
+XLA graph; real compilation + execution happens at `torch_xla.sync()`.
+First call triggers a Neuron compile (writes to
+`/var/tmp/neuron-compile-cache/`), subsequent calls hit the NEFF cache.
+The ~1.8 ms floor here is almost entirely **PCIe launch + DMA
+round-trip**, not compute — the add itself takes microseconds.
+
+### 4. `NKI on Neuron` — same chip as row 3, kernel written by you
+```python
+@nki.jit
+def kernel(a, b):
+    return nl.store(..., nl.load(a) + nl.load(b))
+```
+Python → `@nki.jit` tracer → **skips XLA**, hands neuron-cc an IR with
+HBM/SBUF/PSUM layout already decided → NEFF → NeuronCore. Runs on the
+**same NeuronCore** as row 3 with the **same launch overhead**. The
+only real difference vs row 3 is that our IR is hand-written rather
+than reverse-engineered from `a + b` by XLA. The 1.8 → 2.1 ms delta is
+"XLA's optimizer minus our teaching-code simplicity." For big shapes
+and heavy fusion (Task 5, Task 6) the ranking flips and hand-written
+NKI can pull ahead.
+
+### 5. `NKI simulator` — pure Python, no hardware
+```python
+nki.simulate_kernel(kernel, a_np, b_np)    # numpy arrays, no device
+```
+Python traces the NKI kernel and *emulates* each NKI instruction on
+numpy arrays. Runs on the host CPU. Useful for correctness testing and
+CI where no Neuron device is available. **Don't** use it for performance
+comparison — it isn't remotely the same code path as any of the four
+above.
+
+### Two rules for reading the numbers
+
+1. **Only rows 3 and 4 are directly comparable.** Same chip, same launch
+   overhead, only difference = how the kernel got generated. That's
+   your "is writing NKI worth it here?" answer.
+2. **Rows 1–2 vs rows 3–4** is a separate question: *is it worth
+   shipping this workload to the accelerator at all?* For small data,
+   the ~1 ms PCIe floor makes CPU the winner; for large shapes or
+   lower precision, the accelerator pulls ahead by 10–100×.
+3. Row 5 (simulator) is off to the side — it only tells you whether
+   your NKI logic is *correct*.
+
 ## Reading `--mode bench` output
 
 Bench mode reports **four** things — a full ladder from CPU to hand-written NKI:
